@@ -11,6 +11,9 @@
 #include <string.h>
 #include <sstream>
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <optional>
 #include <tuple>
 #include <chrono>
 
@@ -23,13 +26,64 @@
 using std::cout;
 using std::endl;
 
+// Fallback option when reading /proc/cpuinfo doesn't work.
+// Tries to read /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_cur_freq or /sys/devices/system/cpu/cpuN/cpufreq/scaling_cur_freq.
+// Logs when a thread couldn't update the frequency if these files don't exist.
+static int fallbackReadCpuinfoFreq(std::vector<sys_sage::Thread*> &threads, bool keep_history)
+{
+    auto readFreq = [](const std::filesystem::path &path) -> std::optional<double> {
+        std::ifstream file (path);
+        if (!file)
+            return std::nullopt;
+        uint64_t freq = 0;
+        if (!(file >> freq) || freq == 0)
+            return std::nullopt;
+        return static_cast<double>(freq) / 1000.0; // turn kHz into MHz
+    };
+    auto storeFreq = [](sys_sage::Thread *thread, double freq, double keep_history) -> int {
+        sys_sage::Core *core = static_cast<sys_sage::Core *>(thread->GetAncestorByType(sys_sage::ComponentType::Core));
+        if (!core)
+            return 1;
+
+        core->SetFreq(freq);
+        if (!keep_history)
+            return 0;
+
+        auto freqHistory = core->GetAttribute<std::vector<std::tuple<long long, double>>>("freq_history");
+        if (freqHistory == nullptr)
+            freqHistory = core->SetAttribute<std::vector<std::tuple<long long, double>>>("freq_history", {});
+        long long ts = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+        freqHistory->push_back(std::make_tuple(ts, freq));
+        return 0;
+    };
+
+    int rval = 0;
+    for (sys_sage::Thread *thread : threads) {
+        int cpuId = thread->GetId();
+        auto dirPath = std::filesystem::path("/sys/devices/system/cpu") / ("cpu" + std::to_string(cpuId)) / "cpufreq";
+
+        int i = 1;
+        if (auto freq = readFreq(dirPath / "cpuinfo_cur_freq"))
+            i = storeFreq(thread, *freq, keep_history);
+        else if (auto freq = readFreq(dirPath / "scaling_cur_freq"))
+            i = storeFreq(thread, *freq, keep_history);
+
+        if (i) {
+            std::cout << "could not update frequency of CPU " << cpuId << '\n';
+            rval = 1;
+        }
+    }
+
+    return rval;
+}
+
 //retrieve frequency in MHz from /proc/cpuinfo for each thread in std::vector<Thread*> threads
 //helper function is called by RefreshCpuCoreFrequency/RefreshFreq methods
-int _readCpuinfoFreq(std::vector<sys_sage::Thread*> threads, bool keep_history = false)
+int _readCpuinfoFreq(std::vector<sys_sage::Thread*> &threads, bool keep_history = false)
 {
     int fd = open("/proc/cpuinfo", O_RDONLY);
     if(fd == -1)
-        return -1;
+        return fallbackReadCpuinfoFreq(threads, keep_history);
 
     /* Advise the kernel of our access pattern.  */
     posix_fadvise(fd, 0, 0, 1);  // FDADVICE_SEQUENTIAL
@@ -38,10 +92,14 @@ int _readCpuinfoFreq(std::vector<sys_sage::Thread*> threads, bool keep_history =
     char buf[BUFFER_SIZE + 1];
     buf[BUFFER_SIZE] = '\0';
     std::stringstream file;
-    while(size_t bytes_read = read(fd, buf, BUFFER_SIZE))
+    while(ssize_t bytes_read = read(fd, buf, BUFFER_SIZE))
     {
-        if (!bytes_read)
+        if (bytes_read == 0)
             break;
+        if (bytes_read == -1) {
+            close(fd);
+            return fallbackReadCpuinfoFreq(threads, keep_history);
+        }
         buf[bytes_read] = '\0';
         file << buf;
     }
@@ -79,7 +137,7 @@ int _readCpuinfoFreq(std::vector<sys_sage::Thread*> threads, bool keep_history =
                 sys_sage::Core* c = static_cast<sys_sage::Core*>(threads[current_thread_pos]->GetAncestorByType(sys_sage::ComponentType::Core));
                 if(c != NULL)
                 {
-                    static_cast<sys_sage::Core*>(c)->SetFreq(freq);
+                    c->SetFreq(freq);
                     if(keep_history)
                     {
                         //check if freq_history exists; if not, create it -- vector of tuples <timestamp,frequency>
@@ -97,14 +155,15 @@ int _readCpuinfoFreq(std::vector<sys_sage::Thread*> threads, bool keep_history =
                         close(fd);
                         return 0;
                     }
+                    threads.erase(threads.begin() + current_thread_pos);
                     current_thread_pos = -1;
                 }
             }
         }
     }
-    cout << "Not all cores updated their Frequency: " << threads_processed << " of total " << num_threads << " processed." << endl;
+    //cout << "Not all cores updated their Frequency: " << threads_processed << " of total " << num_threads << " processed." << endl;
     close(fd);
-    return 1;
+    return fallbackReadCpuinfoFreq(threads, keep_history); // use fallback option on the rest of the threads
 }
 
 int sys_sage::Node::RefreshCpuCoreFrequency(bool keep_history)
